@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
+## [GPUI 液态玻璃](crates/gpui_liquid_glass/README.md)
+
+本分支提供 GPUI Kit 的独立材质组件和 [WGPU 渲染扩展](crates/gpui_wgpu/LIQUID-GLASS.md)。
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)

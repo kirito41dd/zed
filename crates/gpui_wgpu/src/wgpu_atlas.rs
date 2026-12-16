@@ -1,3 +1,4 @@
+// 同时兼容快照和 Zed 的 wgpu 版本，新增的队列字段沿用默认值。
 use anyhow::{Context as _, Result};
 use etagere::{BucketedAtlasAllocator, size2};
 use gpui::{
@@ -425,8 +426,7 @@ mod tests {
                         .using_alignment(adapter.limits()),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                    default_queue: wgpu::QueueDescriptor::default(),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;

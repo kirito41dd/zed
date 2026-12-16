@@ -1,3 +1,4 @@
+// 在 gpui-pre-wgpu 0.3.15 基础上增加液态玻璃材质，改动说明见上级目录 LIQUID-GLASS.md。
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -23,12 +24,14 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 /// Shader variant for backends with storage buffer support.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
+    include_str!("silk.wgsl"),
     include_str!("shaders_storage.wgsl"),
 );
 
 /// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
 const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
+    include_str!("silk.wgsl"),
     include_str!("shaders_webgl.wgsl"),
 );
 
@@ -36,6 +39,7 @@ const WEBGL_SHADERS: &str = concat!(
 const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
+    include_str!("silk.wgsl"),
     include_str!("shaders_storage.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
@@ -43,6 +47,7 @@ const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
 const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
+    include_str!("silk.wgsl"),
     include_str!("shaders_webgl.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
@@ -211,7 +216,12 @@ struct CachedTextureBindGroup {
     bind_group: wgpu::BindGroup,
 }
 
+#[path = "backdrop.rs"]
+mod backdrop;
+use backdrop::Backdrop;
+
 struct WgpuRendererCore {
+    backdrop: Option<Backdrop>,
     resources: WgpuResources,
     atlas: Arc<WgpuAtlas>,
     gamma_offset: u64,
@@ -225,11 +235,6 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -410,7 +415,7 @@ impl WgpuRenderer {
                 surface_caps
                     .formats
                     .iter()
-                    .find(|format| !format.has_srgb_suffix())
+                    .find(|format| **format == format.remove_srgb_suffix())
                     .copied()
             })
             .or_else(|| surface_caps.formats.first().copied())
@@ -1294,10 +1299,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
+            backdrop: None,
             target_format,
             max_texture_size,
         }
@@ -1312,6 +1314,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.backdrop = None;
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1404,6 +1408,33 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        // 先画当前面板下面的内容，合成后再画前景，避免控件也进入采样纹理。
+        let panel = scene.quads.iter().enumerate().find(|(_, quad)| {
+            matches!(quad.border_style, gpui::BorderStyle::Dashed)
+                && quad.border_widths == Default::default()
+                && quad.border_color.h == 0.8125
+        });
+        let cut = panel.map(|(index, _)| index);
+        if let Some((_, quad)) = panel {
+            let extent = (size.width.0 as u32, size.height.0 as u32);
+            if self
+                .backdrop
+                .as_ref()
+                .is_none_or(|layer| layer.extent != extent)
+            {
+                self.backdrop = Some(Backdrop::new(
+                    &self.resources.device,
+                    self.target_format,
+                    extent,
+                    self.backdrop.take(),
+                ));
+            }
+            if let Some(layer) = &self.backdrop {
+                layer.update(&self.resources.queue, quad);
+            }
+        } else {
+            self.backdrop = None;
+        }
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1426,7 +1457,10 @@ impl WgpuRendererCore {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
+                    view: self
+                        .backdrop
+                        .as_ref()
+                        .map_or(frame_view, |layer| &layer.source),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
@@ -1449,7 +1483,8 @@ impl WgpuRendererCore {
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                // 不透明预绘的实例编号与普通批次相反，切分时两次都排除面板。
+                instance_range(cut.map_or(0, |index| scene.quads.len() - index)..scene.quads.len()),
                 &mut pass,
             );
 
@@ -1478,6 +1513,57 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
+                        let mut range = range;
+                        if let Some(index) = cut.filter(|index| range.contains(index))
+                            && let Some(layer) = &self.backdrop
+                        {
+                            if index > range.start {
+                                self.draw_instances(
+                                    &instance_bindings.quads,
+                                    &self.resources.pipelines.quads,
+                                    instance_range(range.start..index),
+                                    &mut pass,
+                                );
+                            }
+                            drop(pass);
+                            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("glass_overlay"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: frame_view,
+                                    resolve_target: None,
+                                    depth_slice: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(clear_color),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: depth_view,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(0.0),
+                                            store: wgpu::StoreOp::Discard,
+                                        }),
+                                        stencil_ops: None,
+                                    },
+                                ),
+                                ..Default::default()
+                            });
+                            pass.set_pipeline(&layer.pipeline);
+                            pass.set_bind_group(0, &layer.bindings, &[]);
+                            pass.draw(0..3, 0..1);
+                            pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
+                            self.draw_instances(
+                                &instance_bindings.quads,
+                                &self.resources.pipelines.opaque_quads,
+                                instance_range(0..scene.quads.len() - index - 1),
+                                &mut pass,
+                            );
+                            range.start = index + 1;
+                            if range.is_empty() {
+                                continue;
+                            }
+                        }
                         self.draw_instances(
                             &instance_bindings.quads,
                             &self.resources().pipelines.quads,

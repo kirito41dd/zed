@@ -1,3 +1,4 @@
+// 在 gpui-pre-wgpu 0.3.15 基础上增加液态玻璃材质，改动说明见上级目录 LIQUID-GLASS.md。
 /* Functions useful for debugging:
 
 // A heat map color for debugging (blue -> cyan -> green -> yellow -> red).
@@ -603,7 +604,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let quad = load_quad(input.quad_id);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+    var background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+    if quad.border_style == 1u && !has_border(quad.border_widths)
+        && (quad.border_color.h == 0.84375 || quad.border_color.h == 0.875) {
+        background = vec4<f32>(liquid_wallpaper(input.position.xy, quad.bounds, quad.border_color), 1.);
+    }
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
     let size = quad.bounds.size;
