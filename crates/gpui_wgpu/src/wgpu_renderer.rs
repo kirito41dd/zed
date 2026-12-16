@@ -1409,13 +1409,17 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         // 先画当前面板下面的内容，合成后再画前景，避免控件也进入采样纹理。
-        let panel = scene.quads.iter().enumerate().find(|(_, quad)| {
-            matches!(quad.border_style, gpui::BorderStyle::Dashed)
-                && quad.border_widths == Default::default()
-                && quad.border_color.h == 0.8125
-        });
-        let cut = panel.map(|(index, _)| index);
-        if let Some((_, quad)) = panel {
+        let mut markers = scene
+            .quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| {
+                matches!(quad.border_style, gpui::BorderStyle::Dashed)
+                    && quad.border_widths == Default::default()
+                    && quad.border_color.h == 0.8125
+            })
+            .peekable();
+        if markers.peek().is_some() {
             let extent = (size.width.0 as u32, size.height.0 as u32);
             if self
                 .backdrop
@@ -1429,8 +1433,13 @@ impl WgpuRendererCore {
                     self.backdrop.take(),
                 ));
             }
-            if let Some(layer) = &self.backdrop {
-                layer.update(&self.resources.queue, quad);
+            if let Some(layer) = &mut self.backdrop {
+                layer.prepare(
+                    &self.resources.device,
+                    &self.resources.queue,
+                    self.target_format,
+                    markers,
+                );
             }
         } else {
             self.backdrop = None;
@@ -1446,6 +1455,16 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
+        // 预绘按反向索引遍历。每段只能预绘到下一块玻璃之前，防止上层的不透明
+        // 矩形在本层采样时遮掉下层文字。相邻标记、同一个批次里的标记也可能连续出现。
+        let mut panels = self
+            .backdrop
+            .iter()
+            .flat_map(|layer| layer.panels.iter().enumerate())
+            .peekable();
+        let end = panels
+            .peek()
+            .map_or(scene.quads.len(), |(_, panel)| panel.index);
         let mut encoder =
             self.resources()
                 .device
@@ -1483,8 +1502,7 @@ impl WgpuRendererCore {
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                // 不透明预绘的实例编号与普通批次相反，切分时两次都排除面板。
-                instance_range(cut.map_or(0, |index| scene.quads.len() - index)..scene.quads.len()),
+                instance_range(scene.quads.len() - end..scene.quads.len()),
                 &mut pass,
             );
 
@@ -1514,9 +1532,21 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
                         let mut range = range;
-                        if let Some(index) = cut.filter(|index| range.contains(index))
-                            && let Some(layer) = &self.backdrop
+                        while let Some((position, panel)) =
+                            panels.next_if(|(_, panel)| range.contains(&panel.index))
                         {
+                            let index = panel.index;
+                            let layer = self.backdrop.as_ref().context("glass layer missing")?;
+                            let (target, end) = if let Some((_, next)) = panels.peek() {
+                                (
+                                    layer
+                                        .next_source(position)
+                                        .context("glass attachment missing")?,
+                                    next.index,
+                                )
+                            } else {
+                                (frame_view, scene.quads.len())
+                            };
                             if index > range.start {
                                 self.draw_instances(
                                     &instance_bindings.quads,
@@ -1529,7 +1559,7 @@ impl WgpuRendererCore {
                             pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("glass_overlay"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: frame_view,
+                                    view: target,
                                     resolve_target: None,
                                     depth_slice: None,
                                     ops: wgpu::Operations {
@@ -1550,19 +1580,21 @@ impl WgpuRendererCore {
                                 ..Default::default()
                             });
                             pass.set_pipeline(&layer.pipeline);
-                            pass.set_bind_group(0, &layer.bindings, &[]);
+                            pass.set_bind_group(0, &panel.bindings, &[]);
                             pass.draw(0..3, 0..1);
                             pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
                             self.draw_instances(
                                 &instance_bindings.quads,
                                 &self.resources.pipelines.opaque_quads,
-                                instance_range(0..scene.quads.len() - index - 1),
+                                instance_range(
+                                    scene.quads.len() - end..scene.quads.len() - index - 1,
+                                ),
                                 &mut pass,
                             );
                             range.start = index + 1;
-                            if range.is_empty() {
-                                continue;
-                            }
+                        }
+                        if range.is_empty() {
+                            continue;
                         }
                         self.draw_instances(
                             &instance_bindings.quads,

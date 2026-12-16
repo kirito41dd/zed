@@ -1,0 +1,24 @@
+<svg width="1440" height="960" viewBox="0 0 1440 960" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2=".65">
+      <stop stop-color="#a3dad4"/><stop offset=".48" stop-color="#eff9ea"/><stop offset="1" stop-color="#ffdaae"/>
+    </linearGradient>
+    <linearGradient id="bay" x1=".1" y1="0" x2=".65" y2="1">
+      <stop stop-color="#e5faf3"/><stop offset=".36" stop-color="#77c8c5"/><stop offset="1" stop-color="#30758c"/>
+    </linearGradient>
+    <linearGradient id="tide" x1="0" y1="0" x2="1" y2=".3">
+      <stop stop-color="#257983"/><stop offset=".66" stop-color="#8cded2"/><stop offset="1" stop-color="#f9e8ba"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1440v960H0z"/>
+  <circle fill="#fff9dd" cx="1175" cy="239" r="107"/>
+  <path fill="#69adb0" opacity=".35" d="M0 192Q216 212 465 417T985 396Q1240 175 1440 285V960H0Z"/>
+  <path fill="url(#bay)" d="M0 490Q210 413 512 498T1156 410Q1321 322 1440 331V960H0Z"/>
+  <path fill="url(#tide)" d="M0 365C360 296 590 826 986 688S1302 452 1440 462V960H0Z"/>
+  <path fill="#156e7c" opacity=".6" d="M0 709Q168 572 480 729T1126 829Q1294 746 1440 737V960H0Z"/>
+  <g fill="none" stroke="#fff" stroke-opacity=".63" stroke-width="3">
+    <path d="M0 370C359 286 600 838 997 699S1300 450 1440 454"/>
+    <path d="M0 395C358 291 604 847 1023 709S1302 482 1440 463"/>
+    <path d="M0 705Q178 559 484 716T1120 837Q1304 735 1440 740"/>
+  </g>
+</svg>

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "glass-studio"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "studio.rs"
+
+[dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component"] }
+gpui-liquid-glass = { path = "../..", features = ["kit", "backdrop"] }
+wasm-bindgen = { version = "0.2.129", default-features = false, features = ["std"] }
+
+[patch.crates-io]
+gpui-pre-wgpu = { path = "../../../gpui_wgpu/pre" }

@@ -35,7 +35,12 @@ impl Glass {
                     );
                     return;
                 }
-                let mut quad = fill(bounds, rgba(0xffffffec));
+                // 纯白色的明度为 1，色相、饱和度不会影响回退色。用这两个分量
+                // 保存光学参数，避免为每个 GPUI 图元扩充数据结构。
+                let mut quad = fill(
+                    bounds,
+                    hsla(self.refraction * 0.5, self.shadow * 0.5, 1., 236. / 255.),
+                );
                 quad.border_style = BorderStyle::Dashed;
                 quad.border_color = hsla(
                     PANEL,

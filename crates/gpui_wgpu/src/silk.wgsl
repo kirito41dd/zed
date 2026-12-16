@@ -60,8 +60,10 @@ fn liquid_wallpaper(p: vec2<f32>, b: Bounds, mat: Hsla) -> vec3<f32> {
         return silk(uv,tilt);
     }
     let q = local/b.size;
-    let swirls = silk(vec2<f32>((q.x-0.5)*1.41,(q.y-0.47)*0.95),vec2<f32>(0.));
-    let paper = vec3<f32>(0.937,0.957,0.988);
-    let edge = 0.70*exp(-abs(q.x-0.21)*3.4)*exp(-abs(q.y-0.32)*5.);
-    return mix(mix(swirls,paper,0.15+edge),paper,smoothstep(0.46,1.0,q.y));
+    // 左侧保留安静的标题区，光带落在导航下和右侧。底部精确过渡到页底色。
+    let swirls = silk(vec2<f32>((q.x-0.5)*1.32,(q.y-0.46)*0.87),vec2<f32>(0.));
+    let paper = vec3<f32>(0.953,0.965,0.988);
+    let calm = mix(vec3<f32>(0.849,0.927,1.),vec3<f32>(0.958,0.959,1.),q.x);
+    let strength = (0.32+0.56*smoothstep(0.15,0.94,q.x))*(1.-0.45*smoothstep(0.08,0.45,q.y));
+    return mix(mix(calm,swirls,strength),paper,smoothstep(0.37,1.0,q.y));
 }

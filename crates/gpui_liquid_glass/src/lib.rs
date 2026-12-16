@@ -3,7 +3,7 @@
     not(test),
     deny(clippy::string_slice, clippy::expect_used, clippy::unwrap_used)
 )]
-//! 不持有应用状态的 GPUI 材质。窗口、可交互控件和主题偏好归调用方所有。
+//! 不持有业务状态的 GPUI 材质。应用负责布局、交互回调和主题偏好。
 //! 启用 gpui 特性后，可把材质当作容器的第一个绝对定位子元素。
 
 /// 鼠标相对窗口中心的位置，归一化到 [-1, 1]。不跟随指针时使用默认值。
@@ -49,37 +49,68 @@ pub enum Wallpaper {
 pub struct Glass {
     radius: f32,
     frost: f32,
+    refraction: f32,
+    shadow: f32,
 }
 
 impl Glass {
     pub const BAR: Self = Self {
         radius: 32.0,
         frost: 0.64,
+        refraction: 1.,
+        shadow: 1.,
     };
     pub const PANEL: Self = Self {
         radius: 36.0,
         frost: 0.54,
+        ..Self::BAR
     };
+
+    /// 0 关闭边缘偏折，1 使用默认强度，最大 2。雾化和高光独立保留。
+    #[must_use]
+    pub fn refraction(mut self, value: f32) -> Self {
+        self.refraction = bounded(value, self.refraction, 2.);
+        self
+    }
+
+    #[must_use]
+    pub fn shadow(mut self, value: f32) -> Self {
+        self.shadow = bounded(value, self.shadow, 2.);
+        self
+    }
 
     #[must_use]
     pub fn radius(mut self, radius: f32) -> Self {
-        if radius.is_finite() {
-            self.radius = radius.clamp(0., 128.);
-        }
+        self.radius = bounded(radius, self.radius, 128.);
         self
     }
 
     #[must_use]
     pub fn frost(mut self, amount: f32) -> Self {
-        if amount.is_finite() {
-            self.frost = amount.clamp(0., 1.);
-        }
+        self.frost = bounded(amount, self.frost, 1.);
         self
+    }
+}
+
+fn bounded(value: f32, fallback: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0., max)
+    } else {
+        fallback
     }
 }
 
 #[cfg(feature = "gpui")]
 mod paint;
+#[cfg(feature = "gpui")]
+mod wallpaper;
+#[cfg(feature = "gpui")]
+pub use wallpaper::{GlassWallpaper, WallpaperFrame};
+
+#[cfg(feature = "kit")]
+mod kit;
+#[cfg(feature = "kit")]
+pub use kit::{ButtonFace, GlassButton, GlassTabs, GlassTheme};
 
 #[cfg(test)]
 mod tests {
@@ -104,7 +135,8 @@ mod tests {
             Glass::BAR.radius(-1.).frost(2.),
             Glass {
                 radius: 0.,
-                frost: 1.
+                frost: 1.,
+                ..Glass::BAR
             }
         );
     }
