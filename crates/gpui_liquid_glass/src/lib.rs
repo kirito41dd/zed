@@ -51,6 +51,8 @@ pub struct Glass {
     frost: f32,
     refraction: f32,
     shadow: f32,
+    dark: bool,
+    untinted: bool,
 }
 
 impl Glass {
@@ -59,12 +61,29 @@ impl Glass {
         frost: 0.64,
         refraction: 1.,
         shadow: 1.,
+        dark: false,
+        untinted: false,
     };
     pub const PANEL: Self = Self {
         radius: 36.0,
         frost: 0.54,
         ..Self::BAR
     };
+
+    /// 根据前景选择明暗玻璃，移动的底图只调节透光率，不翻转文字。
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn for_foreground(mut self, foreground: Foreground) -> Self {
+        self.dark = foreground == Foreground::White;
+        self
+    }
+
+    /// 保留折射和散射，去掉按前景明暗混入的底色。短标签由字形投影保证对比度。
+    #[must_use]
+    pub fn untinted(mut self) -> Self {
+        self.untinted = true;
+        self
+    }
 
     /// 0 关闭边缘偏折，1 使用默认强度，最大 2。雾化和高光独立保留。
     #[must_use]
@@ -100,6 +119,10 @@ fn bounded(value: f32, fallback: f32, max: f32) -> f32 {
     }
 }
 
+#[cfg(feature = "gpui")]
+mod foreground;
+#[cfg(feature = "gpui")]
+pub use foreground::Foreground;
 #[cfg(feature = "gpui")]
 mod paint;
 #[cfg(feature = "gpui")]

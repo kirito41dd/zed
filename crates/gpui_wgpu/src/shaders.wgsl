@@ -542,6 +542,18 @@ fn has_border(border_widths: Edges) -> bool {
         || border_widths.left != 0.0;
 }
 
+// 底色和柔焦壁纸同步退到透明，避免底色在壁纸已经清晰的地方留下一条切线。
+const PAPER_FADE: f32 = 18.;
+
+fn paper_coverage(inside: f32, scale: f32, half_width: f32) -> f32 {
+    return smoothstep(0., max(1., min(PAPER_FADE * scale, half_width)), inside);
+}
+
+// 无需读取下层附件的玻璃高光。与壁纸使用不同的无边框材质标记。
+fn is_lens_rim(quad: Quad) -> bool {
+    return quad.border_style == 1u && quad.border_color.h == 0.90625 && !has_border(quad.border_widths);
+}
+
 fn is_shaped(quad: Quad) -> bool {
     return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
@@ -586,7 +598,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
+    let simple = !is_shaped(quad) && quad.background.tag == 0u && !is_lens_rim(quad);
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
@@ -602,9 +614,41 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     }
 
     let quad = load_quad(input.quad_id);
+    if is_lens_rim(quad) {
+        let scale = max(0.25, quad.background.solid.h * 8.);
+        let half_extent = 0.5 * quad.bounds.size / scale;
+        let point = (input.position.xy - quad.bounds.origin) / scale - half_extent;
+        let gap = half_extent - abs(point);
+        if min(gap.x, gap.y) > MAX_LENS_BEVEL {
+            return vec4<f32>(0.);
+        }
+        let surface = lens_surface(point, half_extent, quad.border_color.s * 128.);
+        // 静止控件没有下层纹理，使用中间亮度。
+        let light = lens_finish(surface, scale, 0.5);
+        let opacity = quad.border_color.l * quad.border_color.a * smoothstep(-0.65, 0.65, surface.inside * scale);
+        return blend_color(vec4<f32>(light.rgb / max(0.0001, light.a), light.a), opacity);
+    }
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     var background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+    if quad.border_style == 1u && !has_border(quad.border_widths)
+        && quad.border_color.h == 0.75 && quad.background.tag == 1u {
+        let scale = max(0.25, quad.border_color.l * 8.);
+        let radius = quad.border_color.s * 128.;
+        let half_size = quad.bounds.size * 0.5;
+        let local = input.position.xy - quad.bounds.origin - half_size;
+        let gap = half_size - abs(local);
+        if min(gap.x, gap.y) > (radius + PAPER_FADE) * scale {
+            return blend_color(background, 1.);
+        }
+        let surface = lens_surface(local / scale, half_size / scale, radius);
+        let fade = paper_coverage(surface.inside * scale, scale, half_size.x);
+        // 高光沿圆角收住，侧面保留连续的底图。
+        let n = surface.normal;
+        let gleam = 0.56 * n.y * n.y * lens_band(surface.uv.x + n.y * 0.54, 0.55);
+        let glint = (gleam + abs(n.x * n.y)) * lens_band(surface.inside - 1.2, max(0.62, 0.52 / scale));
+        return blend_color(background, mix(fade, 1., glint));
+    }
     if quad.border_style == 1u && !has_border(quad.border_widths)
         && (quad.border_color.h == 0.84375 || quad.border_color.h == 0.875) {
         background = vec4<f32>(liquid_wallpaper(input.position.xy, quad.bounds, quad.border_color), 1.);
@@ -1384,34 +1428,96 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) glyph_bounds: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) shadow_scale: f32,
+    @location(5) @interpolate(flat) compact_shadow: u32,
 }
 
 @vertex
 fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoSpriteVarying {
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    var unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let sprite = load_mono_sprite(instance_id);
-
     var out = MonoSpriteVarying();
+    out.shadow_scale = 0.;
+    out.compact_shadow = 0u;
+    out.glyph_bounds = vec4<f32>(0.);
+    // 只为显式申请柔影的白色字形扩展绘制边界，保持真实排版、裁剪和命中区域不变。
+    let compact = sprite.color.h == 0.96875;
+    if sprite.color.l == 1. && (sprite.color.h == 0.9375 || compact) && sprite.color.s > 0. {
+        out.compact_shadow = select(0u, 1u, compact);
+        let scale = sprite.color.s * 8.;
+        out.shadow_scale = scale;
+        out.glyph_bounds = vec4<f32>(vec2<f32>(sprite.tile.bounds.origin), vec2<f32>(sprite.tile.bounds.size));
+        let padding = select(4.5, 3.65, compact);
+        let offset = select(1., 0.7, compact);
+        unit_vertex += ((unit_vertex * 2. - 1.) * padding + vec2<f32>(0., offset)) * scale / max(sprite.bounds.size, vec2<f32>(1.));
+    }
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
-
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = hsla_to_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     return out;
 }
 
+// 限制双线性过滤在当前字形的纹理块内，边缘外按透明处理，防止相邻字形串色。
+fn glyph_mask(p: vec2<f32>, rect: vec4<f32>, texel: vec2<f32>) -> vec3<f32> {
+    let local = p - rect.xy;
+    let coverage = saturate(min(local, rect.zw - local) + 0.5);
+    let sample_at = rect.xy + clamp(local, vec2<f32>(0.5), max(vec2<f32>(0.5), rect.zw - 0.5));
+    return textureSampleLevel(t_sprite, s_sprite, sample_at * texel, 0.).rgb * coverage.x * coverage.y;
+}
+
+fn glyph_shade(point:vec2<f32>, rect:vec4<f32>, texel:vec2<f32>, scale:f32, compact:bool) -> f32 {
+    // 近环保护笔画，远环下移形成柔和投影。使用固定旋转避免每个样本重复计算角度。
+    var axis = vec2<f32>(1.,0.);
+    let rotate = mat2x2<f32>(vec2<f32>(0.707107,0.707107),vec2<f32>(-0.707107,0.707107));
+    let inner = select(vec2<f32>(0.97,0.45), vec2<f32>(0.89,0.20), compact);
+    let outer = select(vec2<f32>(2.38,1.35), vec2<f32>(1.73,0.47), compact);
+    var near = 0.;
+    var far = 0.;
+    var contact = 0.;
+    var halo = 0.;
+    for(var i=0; i<8; i++){
+        let coverage = glyph_mask(point + scale * (axis * inner.x - vec2<f32>(0.,inner.y)),rect,texel).r;
+        near += coverage;
+        contact = max(contact, coverage);
+        far += glyph_mask(point + scale * (axis * outer.x - vec2<f32>(0.,outer.y)),rect,texel).r;
+        if compact {
+            // 最外层与近环错开半步，打散细笔画外侧的硬边。
+            let direction = (axis + rotate * axis) * 0.541196;
+            halo += glyph_mask(point + scale * (direction * 2.85 - vec2<f32>(0.,0.91)),rect,texel).r;
+        }
+        axis = rotate * axis;
+    }
+    // 靠近细笔画时保留最近一侧的遮挡，避免与周围的透明样本平均后丢失轮廓。
+    let tight = min(0.68, contact * 0.17 + near * 0.089 + far * 0.067 + halo * 0.041);
+    return select(near * 0.058 + far * 0.046, tight, compact);
+}
+
+const GLYPH_SHADE_COLOR = vec3<f32>(0.015,0.052,0.13);
+
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
-
-    // Alpha clip after using the derivatives.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
+    if any(input.clip_distances < vec4<f32>(0.)) {
+        return vec4<f32>(0.);
     }
-
-    return blend_color(input.color, alpha_corrected);
+    if input.shadow_scale <= 0. {
+        return blend_color(input.color, alpha_corrected);
+    }
+    let extent = vec2<f32>(textureDimensions(t_sprite, 0));
+    let point = input.tile_position * extent;
+    let rect = input.glyph_bounds;
+    let texel = 1. / extent;
+    let scale = input.shadow_scale;
+    let ink = apply_contrast_and_gamma_correction(glyph_mask(point, rect, texel).r, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
+    if ink >= 0.999 { return blend_color(input.color, ink); }
+    let shadow = glyph_shade(point,rect,texel,scale,input.compact_shadow != 0u) * (1. - ink);
+    let alpha = ink + shadow;
+    let color = (ink * input.color.rgb + shadow * GLYPH_SHADE_COLOR) / max(alpha,0.0001);
+    return blend_color(vec4<f32>(color,input.color.a),alpha);
 }
 
 // --- polychrome sprites --- //
@@ -1450,6 +1556,24 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+// 只处理 gpui-liquid-glass 的柔焦壁纸。左右对称，左侧两项存上下圆角，
+// 右侧是按设备比例缩放的标记。半径为零的一端已被窗口裁切，要忽略该边。
+fn frost_coverage(position: vec2<f32>, bounds: Bounds, corners: Corners) -> f32 {
+    let half_size = bounds.size * 0.5;
+    let local = position - bounds.origin - half_size;
+    let side = abs(local.x) - half_size.x;
+    var distance = side;
+    if corners.top_left > 0. {
+        let r = corners.top_left;
+        distance = max(distance, quad_sdf_impl(vec2<f32>(side, -local.y - half_size.y) + r, r));
+    }
+    if corners.bottom_left > 0. {
+        let r = corners.bottom_left;
+        distance = max(distance, quad_sdf_impl(vec2<f32>(side, local.y - half_size.y) + r, r));
+    }
+    return paper_coverage(-distance, -corners.top_right, half_size.x);
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     var color = textureSample(t_sprite, s_sprite, input.tile_position);
@@ -1460,6 +1584,11 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let sprite = load_poly_sprite(input.sprite_id);
     if (sprite.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
+    }
+    let corners = sprite.corner_radii;
+    if corners.top_right < 0. && corners.bottom_right == 2. * corners.top_right {
+        let coverage = frost_coverage(input.position.xy, sprite.bounds, corners);
+        return blend_color(color, input.opacity * coverage);
     }
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     return blend_color(color, input.opacity * saturate(0.5 - distance));

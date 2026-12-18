@@ -1,9 +1,9 @@
 // 仅从同一帧的下层颜色附件采样，和前景绘制不共享可写附件。
 struct Params {
-    rect: vec4<f32>,
+    rects: array<vec4<f32>, 4>,
     style: vec4<f32>,
     clip: vec4<f32>,
-    shadow: vec4<f32>,
+    composite: vec4<f32>, // 阴影强度、同层面板数、深色玻璃、无底色
 }
 @group(0) @binding(0) var under: texture_2d<f32>;
 @group(0) @binding(1) var filtering: sampler;
@@ -21,7 +21,13 @@ fn color(p:vec2<f32>) -> vec3<f32> {
     let p = pos.xy;
     let c = textureLoad(under,vec2<i32>(p),0);
     let clip = params.clip;
-    let rect = params.rect;
+    var rect = params.rects[0];
+    // 直接使用布局吸附到设备像素后的边界，不用平均列宽推算，避免高分屏出现接缝。
+    for (var i = 1u; i < u32(params.composite.y); i++) {
+        let next = params.rects[i];
+        if p.x < (rect.x + rect.z + next.x) * 0.5 { break; }
+        rect = next;
+    }
     let scale = max(params.style.x,0.25);
     let halfsize = rect.zw*0.5/scale;
     let x = (p-rect.xy)/scale-halfsize;
@@ -29,45 +35,83 @@ fn color(p:vec2<f32>) -> vec3<f32> {
         return c;
     }
 
-    // 圆角矩形的有符号距离和向外法线。在长边中部也能连续折射。
-    let radius = min(params.style.y,min(halfsize.x,halfsize.y));
-    let q = abs(x)-halfsize+vec2<f32>(radius);
-    let v = max(q,vec2<f32>(0.));
-    let d = radius-length(v)-min(max(q.x,q.y),0.);
-    let axis = select(vec2<f32>(0.,1.),vec2<f32>(1.,0.),q.x>q.y);
-    let n = sign(x)*select(axis,v/max(0.001,length(v)),length(v)>0.001);
-    // 小控件的倒角和阴影随短边收窄，避免在相邻标签上出现整片暗影。
-    let depth = smoothstep(18.,32.,min(halfsize.x,halfsize.y));
-    let shade = params.shadow.x*mix(0.035,0.10,depth)*exp(-abs(d+mix(1.5,4.,depth))*mix(0.42,0.12,depth));
-    let shadow = c.rgb*(1.-shade*smoothstep(-0.7,1.0,n.y)*(1.-smoothstep(20.,34.,-d)));
-    if d < -0.65 { return vec4<f32>(shadow,c.a); }
+    let surface = lens_surface(x, halfsize, params.style.y);
+    let d = surface.inside;
+    let n = surface.normal;
+    let depth = smoothstep(16., 38., min(halfsize.x, halfsize.y));
+    let aa = 0.65 / scale;
+    // 漫射投影与近边的接触阴影分离。两者随短边一起收窄。
+    var shadow = c.rgb;
+    if d < aa {
+        let sky = smoothstep(-1., 0.85, n.y);
+        let lift = mix(1.4, 3.7, depth);
+        let gap = max(0., -d);
+        let ambient = lens_band(gap - lift, mix(4.,12.,depth)) * (0.015 + 0.023 * depth);
+        let contact = exp2(-gap / mix(0.64,1.30,depth)) * (0.088 + 0.040 * depth);
+        let shade = (0.22 + 0.78 * sky) * ambient + (0.62 + 0.38 * sky) * contact;
+        // 投影中的透光只落在背光侧，靠近接触面和远离物体时自然消失。
+        let caustic = lens_band(gap - lift * 1.22, 0.77 * lift)
+            * smoothstep(0., 1.2, gap) * max(0., dot(n, vec2<f32>(0.48,0.877)))
+            * lens_band(surface.uv.x - 0.36, 0.68);
+        let support = params.composite.x * (1. - smoothstep(22.,34.,gap));
+        shadow = shadow * (1. - support * shade) + support * caustic * vec3<f32>(0.026,0.042,0.052);
+        if d < -aa { return vec4<f32>(shadow,c.a); }
+    }
 
-    // 边缘折射更强，中心扩大散射半径，文字在最后一层保持清晰。
-    let f = clamp(1.-d/mix(6.,12.,depth),0.,1.);
-    let s = p-params.style.w*scale*n*(mix(5.8,13.2,depth)*f*f);
-    let r = scale*(mix(4.5,10.6,depth)*(1.-0.88*f));
+    let f = surface.slope;
+    // 平面与倒角共用同一条柔焦曲线。
+    let t = max(0., d) / surface.width;
+    let interior = 1. - exp2(-2.5 * t * t);
+    let magnify = surface.uv * min(2.2, 0.034 * min(halfsize.x,halfsize.y)) * interior;
+    let ray = lens_ray(surface, 1.49);
+    let travel = params.style.w * scale;
+    // 掠射时侧壁将面板内侧的颜色带回边缘。限制取景跨度，避免
+    // 小圆角把另一侧的内容折进来。与主折射共用散射核，保留单个焦点。
+    let rim = f * mix(exp2(-4.6 * t), ray.reflection, 0.14);
+    let limit = min(1.06 * min(halfsize.x, halfsize.y), 1.35 * params.style.y);
+    let shift = rim * min(2.75 * surface.width * params.style.w, limit);
+    let s = p - travel * (magnify + n * ray.offset) - scale * n * shift;
+    // 低雾度保留壁纸上的细线。菜单、工具栏等覆盖文字的表面需要更宽的散射范围。
+    let strength = params.style.z;
+    let radius = mix(2.4, 6.6, depth) + 8.8 * smoothstep(0.09, 0.46, strength);
+    // 表面越陡，散射核覆盖的背景越宽，避免文字在边缘缩成亮点。
+    let r = scale * (radius * mix(0.3, 1., interior) + 0.39 * shift);
     let taps = select(48,16,depth < 0.45);
-    let stride = r*1.157/sqrt(f32(taps));
-    var fog = color(s)*0.04;
+    let stride = r*1.4/sqrt(f32(taps));
+    let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let center = color(s);
+    let center_luma = dot(center, weights);
+    var fog = center * 0.04;
+    var square = center_luma * center_luma * 0.04;
     // 黄金角递推，避免每个采样点重新计算两次三角函数。
     var axis_sample = vec2<f32>(1.,0.);
     let rotate = mat2x2<f32>(vec2<f32>(-0.7373689,0.6754903),vec2<f32>(-0.6754903,-0.7373689));
     for(var i=0;i<taps;i++){
         let delta = axis_sample*sqrt(f32(i)+0.5)*stride;
-        fog += (0.96/f32(taps))*color(s+delta);
+        let sample_color = color(s + delta);
+        let luminance = dot(sample_color, weights);
+        // 外圈权重渐弱，避免均匀圆盘的边界在细线上形成重影。半步取样保证权重和为 0.96。
+        let weight = 1.92 / f32(taps) * (1. - (f32(i) + 0.5) / f32(taps));
+        fog += weight * sample_color;
+        square += weight * luminance * luminance;
         axis_sample = rotate * axis_sample;
     }
-    // 只在倒角处略微分离红蓝通道，保留面板内部的中性色。
-    let fringe = params.style.w*scale*n*0.78*f*f;
-    let separated = vec3<f32>(color(s+fringe).r, fog.g, color(s-fringe).b);
-    fog = mix(fog,separated,0.23*f*f);
-    let l = dot(fog,vec3<f32>(0.21,0.72,0.07));
-    var tint = mix(vec3<f32>(l),fog,1.22);
-    let frost = clamp(params.style.z*(1.-0.65*f)+0.13*(1.-smoothstep(0.48,0.87,l)),0.,1.);
-    tint = mix(tint,vec3<f32>(0.964,0.984,1.0),frost);
-    let dir = dot(n,vec2<f32>(-0.56,-0.828));
-    tint *= 1.-(0.05+0.08*max(-dir,0.0))*exp(-abs(d-2.1)*0.7);
-    tint = mix(tint,vec3<f32>(1.),(0.44+0.56*abs(dir))*exp(-abs(d-0.9)*0.93));
-    tint += vec3<f32>(0.075)*f*max(dir,0.);
-    return vec4<f32>(mix(shadow,tint,smoothstep(-0.6,0.6,d)),1.);
+    // 复用散射样本的亮度方差。正文滚入导航时抑制细碎笔画，纯色区域保留原色。
+    let mean = dot(fog, weights);
+    let busy = smoothstep(0.004, 0.044, square - mean * mean);
+    // 用当前字色所需的明暗差反推最低混合量，避免中间亮度被压成同一片灰。
+    let dark = params.composite.z > 0.5;
+    let base = select(vec3<f32>(1.), vec3<f32>(0.025, 0.055, 0.12), dark);
+    let luma = dot(fog, weights);
+    let tint = clamp(mix(vec3<f32>(luma), fog, 1.09), vec3<f32>(0.), vec3<f32>(1.));
+    let value = dot(tint, weights);
+    // 浅底导航只需托住深色标签。让滚动文字略微变暗，避免笔画周围反向泛白。
+    let threshold = select(0.64 + 0.018 * busy, 0.405 - 0.10 * busy, dark);
+    let required = select(threshold - value, value - threshold, dark) / max(abs(dot(base, weights) - value), 0.001);
+    let amount = max(strength, saturate(required) * smoothstep(0., 0.09, strength));
+    // 清透面只柔化下层纹理，明暗对比留给随后绘制的字形。
+    let body = select(mix(tint, base, amount * mix(0.16, 1., interior)), fog, params.composite.w > 0.5);
+    let light = lens_finish(surface, scale, mean);
+    let glass = body * (1. - light.a) + light.rgb;
+    return mix(vec4<f32>(shadow,c.a), vec4<f32>(glass,1.), smoothstep(-aa,aa,d));
 }

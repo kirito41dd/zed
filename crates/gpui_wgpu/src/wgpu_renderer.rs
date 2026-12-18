@@ -25,6 +25,7 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("silk.wgsl"),
+    include_str!("lens.wgsl"),
     include_str!("shaders_storage.wgsl"),
 );
 
@@ -32,6 +33,7 @@ const STORAGE_BUFFER_SHADERS: &str = concat!(
 const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("silk.wgsl"),
+    include_str!("lens.wgsl"),
     include_str!("shaders_webgl.wgsl"),
 );
 
@@ -40,6 +42,7 @@ const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
     include_str!("silk.wgsl"),
+    include_str!("lens.wgsl"),
     include_str!("shaders_storage.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
@@ -48,6 +51,7 @@ const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
     include_str!("silk.wgsl"),
+    include_str!("lens.wgsl"),
     include_str!("shaders_webgl.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
@@ -1413,11 +1417,7 @@ impl WgpuRendererCore {
             .quads
             .iter()
             .enumerate()
-            .filter(|(_, quad)| {
-                matches!(quad.border_style, gpui::BorderStyle::Dashed)
-                    && quad.border_widths == Default::default()
-                    && quad.border_color.h == 0.8125
-            })
+            .filter(|(_, quad)| backdrop::is_panel(quad))
             .peekable();
         if markers.peek().is_some() {
             let extent = (size.width.0 as u32, size.height.0 as u32);
@@ -1464,7 +1464,7 @@ impl WgpuRendererCore {
             .peekable();
         let end = panels
             .peek()
-            .map_or(scene.quads.len(), |(_, panel)| panel.index);
+            .map_or(scene.quads.len(), |(_, panel)| panel.indices.start);
         let mut encoder =
             self.resources()
                 .device
@@ -1533,16 +1533,16 @@ impl WgpuRendererCore {
                         quad_cursor += range.len() as u32;
                         let mut range = range;
                         while let Some((position, panel)) =
-                            panels.next_if(|(_, panel)| range.contains(&panel.index))
+                            panels.next_if(|(_, panel)| range.contains(&panel.indices.start))
                         {
-                            let index = panel.index;
+                            let index = panel.indices.start;
                             let layer = self.backdrop.as_ref().context("glass layer missing")?;
                             let (target, end) = if let Some((_, next)) = panels.peek() {
                                 (
                                     layer
                                         .next_source(position)
                                         .context("glass attachment missing")?,
-                                    next.index,
+                                    next.indices.start,
                                 )
                             } else {
                                 (frame_view, scene.quads.len())
@@ -1587,11 +1587,11 @@ impl WgpuRendererCore {
                                 &instance_bindings.quads,
                                 &self.resources.pipelines.opaque_quads,
                                 instance_range(
-                                    scene.quads.len() - end..scene.quads.len() - index - 1,
+                                    scene.quads.len() - end..scene.quads.len() - panel.indices.end,
                                 ),
                                 &mut pass,
                             );
-                            range.start = index + 1;
+                            range.start = panel.indices.end;
                         }
                         if range.is_empty() {
                             continue;
@@ -2848,6 +2848,14 @@ mod tests {
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
         assert_eq!(image.dimensions(), (4, 4));
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    use wgpu::naga;
+
+    #[test]
+    fn glass_shader_is_valid_without_optional_features() {
+        validate_wgsl(backdrop::SHADER, naga::valid::Capabilities::empty());
     }
 
     #[test]

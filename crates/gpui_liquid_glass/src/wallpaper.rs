@@ -1,6 +1,6 @@
 //! 同一幅画在窗口下方保持清晰，透过阅读区时使用预先渲染的柔焦版本。
 //! 长列表的卡片只裁剪图片，不采集文字或触发额外的全屏合成。
-use crate::bounded;
+use crate::{Foreground, bounded, foreground::luminance};
 use gpui::{
     App, Bounds, Corners, DevicePixels, Div, ParentElement, Pixels, Point, RenderImage, Size,
     Styled, SvgSize, Window, canvas, div, img, point, px, size,
@@ -70,7 +70,7 @@ impl GlassWallpaper {
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "缺少 SVG 根元素")
             })?;
-        let blur = width.max(height) as f32 * (14. / 1600.);
+        let blur = width.max(height) as f32 * (12. / 1600.);
         let soft = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
                 <defs><filter id="gpui-wallpaper-frost"><feGaussianBlur stdDeviation="{blur}"/></filter></defs>
@@ -113,6 +113,84 @@ pub struct WallpaperFrame<'a> {
 }
 
 impl WallpaperFrame<'_> {
+    /// 区域坐标为窗口逻辑像素。取柔焦壁纸的分位亮度，忽略点状高光。
+    /// 仅适用于不透明壁纸直接承托的元素，不读取窗口、文字或纹理附件。
+    pub fn foreground(&self, area: Bounds<Pixels>, previous: Foreground) -> Foreground {
+        self.range(area)
+            .map_or(previous, |(low, high)| previous.choose(low, high))
+    }
+
+    /// 为直接悬浮在插画上的短标题组选择字色。只在明暗混杂时为这一区域调整底色。
+    pub fn protect(
+        &self,
+        base: Div,
+        area: Bounds<Pixels>,
+        previous: Foreground,
+    ) -> (Div, Foreground) {
+        let Some((low, high)) = self.range(area) else {
+            return (base, previous);
+        };
+        let ink = previous.choose(low, high);
+        let Some(shadow) = ink.protection(low, high) else {
+            return (base, ink);
+        };
+        let veil = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.paint_drop_shadows(area, Corners::all(px(30.)), &[shadow]);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+        (base.child(veil), ink)
+    }
+
+    fn range(&self, area: Bounds<Pixels>) -> Option<(f32, f32)> {
+        let area = area.intersect(&self.bounds);
+        if area.is_empty() {
+            return None;
+        }
+        let data = self.art.soft.as_bytes(0)?;
+        let extent = self.art.soft.size(0);
+        let to_pixel = |start: Pixels,
+                        length: Pixels,
+                        origin: Pixels,
+                        total: Pixels,
+                        pixels: DevicePixels,
+                        t: f32| {
+            let value = f32::from(start - origin + length * t) / f32::from(total);
+            ((value * pixels.0 as f32) as usize).min((pixels.0 - 1).max(0) as usize)
+        };
+        let mut levels = [0.; 45];
+        for (i, sample) in levels.iter_mut().enumerate() {
+            let x = to_pixel(
+                area.left(),
+                area.size.width,
+                self.bounds.left(),
+                self.bounds.size.width,
+                extent.width,
+                ((i % 9) as f32 + 0.5) / 9.,
+            );
+            let y = to_pixel(
+                area.top(),
+                area.size.height,
+                self.bounds.top(),
+                self.bounds.size.height,
+                extent.height,
+                ((i / 9) as f32 + 0.5) / 5.,
+            );
+            let offset = (y * extent.width.0 as usize + x) * 4;
+            // GPUI 的 SVG 光栅图以 BGRA 存储。
+            let &[b, g, r, _] = data.get(offset..offset + 4)? else {
+                return None;
+            };
+            *sample = luminance([r, g, b].map(|byte| f32::from(byte) / 255.));
+        }
+        levels.sort_unstable_by(f32::total_cmp);
+        Some((levels[4], levels[40]))
+    }
+
     pub fn background(&self, base: Div, opacity: f32) -> Div {
         let area = self.bounds;
         base.child(
@@ -123,6 +201,52 @@ impl WallpaperFrame<'_> {
                 .w(area.size.width)
                 .h(area.size.height)
                 .opacity(bounded(opacity, 1., 1.)),
+        )
+    }
+
+    /// 遮住悬浮导航上方空隙里的半行正文。只在导航上沿内侧渐隐，
+    /// 让栏内其余区域直接采样滚动内容，避免取到一整块静止壁纸。
+    pub fn scroll_edge(&self, base: Div, bar_top: Pixels, amount: f32) -> Div {
+        let amount = bounded(amount, 0., 1.);
+        if amount == 0. {
+            return base;
+        }
+        let frame = self.bounds;
+        const BANDS: usize = 8;
+        let step = px(2.);
+        let bands = (0..BANDS).map(|i| {
+            let image = self.art.clear.clone();
+            let height = if i == 0 { bar_top.max(px(0.)) } else { step };
+            let opacity =
+                amount * (1. + (std::f32::consts::PI * i as f32 / BANDS as f32).cos()) * 0.5;
+            div().w_full().h(height).flex_none().opacity(opacity).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if let Err(error) = window.paint_image(
+                            bounds,
+                            frame,
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        ) {
+                            eprintln!("无法绘制顶部壁纸，保留原来的画面。{error}");
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        });
+        base.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(bands),
         )
     }
 
@@ -148,12 +272,7 @@ impl WallpaperFrame<'_> {
                 } else {
                     radius
                 };
-                let corners = Corners {
-                    top_left: top,
-                    top_right: top,
-                    bottom_left: bottom,
-                    bottom_right: bottom,
-                };
+                let corners = frost_corners(top, bottom);
                 if let Err(error) =
                     window.paint_image(bounds, frame, corners, image.clone(), 0, false)
                 {
@@ -176,9 +295,42 @@ impl WallpaperFrame<'_> {
     }
 }
 
+// 柔焦底片左右对称。仅与支持 backdrop 的渲染器配对时，右边两项保留为
+// 负的 1:2 标记。GPUI 会缩放半径，渲染器可直接取得设备比例，左边仍是实际圆角。
+// 纵向裁切时保留 0 半径，避免把视口裁切线当成需要渐隐的卡片边缘。
+fn frost_corners(top: Pixels, bottom: Pixels) -> Corners<Pixels> {
+    let feather = cfg!(feature = "backdrop");
+    Corners {
+        top_left: top,
+        bottom_left: bottom,
+        top_right: if feather { px(-1.) } else { top },
+        bottom_right: if feather { px(-2.) } else { bottom },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frost_preserves_clipped_ends_and_device_scale() {
+        for (top, bottom) in [(27., 27.), (0., 27.), (27., 0.), (0., 0.)] {
+            for scale in [1., 1.5, 2.] {
+                let corners = frost_corners(px(top), px(bottom))
+                    .clamp_radii_for_quad_size(size(px(320.), px(180.)))
+                    .scale(scale);
+                assert_eq!(corners.top_left, px(top).scale(scale));
+                assert_eq!(corners.bottom_left, px(bottom).scale(scale));
+                if cfg!(feature = "backdrop") {
+                    assert_eq!(corners.top_right, px(-1.).scale(scale));
+                    assert_eq!(corners.bottom_right, corners.top_right * 2.);
+                } else {
+                    assert_eq!(corners.top_right, corners.top_left);
+                    assert_eq!(corners.bottom_right, corners.bottom_left);
+                }
+            }
+        }
+    }
 
     #[test]
     fn crop_covers_all_viewports_and_limits_parallax() {
